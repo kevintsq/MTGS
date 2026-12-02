@@ -132,6 +132,57 @@ def _release_pinned_cache():
         empty()
 
 
+# CUDA tensors of at least this size go to pageable host memory in a checkpoint snapshot (exact size, blocking copy);
+# smaller ones to pinned memory (non-blocking), which PyTorch's caching host allocator rounds up to a power of two:
+# pinned only, the snapshot took 1.9x the checkpoint (a 2.0 GB features_rest got a 4 GB block; 4.94 GB for a 2.64 GB
+# file on fpt_bx_00), ~60 GB for pv_area0806's 31 GB.
+_SNAPSHOT_PINNED_MAX = 64 << 20
+
+
+def _snapshot_bytes(obj) -> int:
+    """Host bytes a checkpoint snapshot of obj takes (see _SNAPSHOT_PINNED_MAX)."""
+    if torch.is_tensor(obj):
+        if not obj.is_cuda:
+            return 0
+        n = obj.numel() * obj.element_size()
+        return n if n >= _SNAPSHOT_PINNED_MAX else (1 << max(n - 1, 0).bit_length() if n > 0 else 0)
+    if isinstance(obj, dict):
+        return sum(_snapshot_bytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_snapshot_bytes(v) for v in obj)
+    return 0
+
+
+def _host_bytes_available():
+    """Bytes this process may still allocate on the host: MemAvailable, capped by the cgroup's memory limit when it
+    runs under one (Slurm jobs; cgroup v2, else v1). None when nothing can be read."""
+    vals = []
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    vals.append(int(line.split()[1]) * 1024); break
+    except OSError:
+        pass
+    try:
+        with open("/proc/self/cgroup") as f:
+            cg = [l.strip().split(":", 2) for l in f]
+        for hier, ctrl, path in cg:
+            if hier == "0" and ctrl == "":                                   # cgroup v2
+                base = Path("/sys/fs/cgroup") / path.lstrip("/")
+                lim, cur = (base / "memory.max").read_text().strip(), (base / "memory.current").read_text().strip()
+                if lim != "max":
+                    vals.append(int(lim) - int(cur))
+            elif "memory" in ctrl.split(","):                                # cgroup v1
+                base = Path("/sys/fs/cgroup/memory") / path.lstrip("/")
+                lim, cur = int((base / "memory.limit_in_bytes").read_text()), int((base / "memory.usage_in_bytes").read_text())
+                if lim < (1 << 60):
+                    vals.append(lim - cur)
+    except (OSError, ValueError):
+        pass
+    return min(vals) if vals else None
+
+
 @dataclass
 class CustomTrainerConfig(TrainerConfig):
     _target: Type = field(default_factory=lambda: CustomTrainer)
@@ -216,6 +267,10 @@ class CustomTrainer(Trainer):
         a read-back of the local file."""
         if torch.is_tensor(obj):
             if obj.is_cuda:
+                if obj.numel() * obj.element_size() >= _SNAPSHOT_PINNED_MAX:
+                    h = torch.empty_like(obj, device="cpu")   # large: exact-size pageable buffer, blocking copy (seconds per save)
+                    h.copy_(obj)
+                    return h
                 try:
                     h = torch.empty_like(obj, device="cpu", pin_memory=True)
                 except RuntimeError:   # no pinned memory left: pageable buffer, blocking copy
@@ -253,8 +308,11 @@ class CustomTrainer(Trainer):
             host.clear()   # the last references to the pinned tensors (save_checkpoint's frame has returned)
             _release_pinned_cache()
 
-    def _write_checkpoint_files(self, host: dict, copied: torch.cuda.Event, ckpt_path: Path, step: int) -> None:
-        copied.synchronize()   # the D2H copies of the snapshot have landed
+    def _write_checkpoint_files(self, host: dict, copied, ckpt_path: Path, step: int) -> None:
+        """copied = the event of the snapshot's D2H copies, or None when `host` is the live (GPU) checkpoint dict
+        written synchronously by save_checkpoint (no host room for a snapshot)."""
+        if copied is not None:
+            copied.synchronize()   # the D2H copies of the snapshot have landed
         for attempt in range(5):
             try:
                 torch.save(host, ckpt_path)
@@ -267,7 +325,7 @@ class CustomTrainer(Trainer):
                     return
                 time.sleep(2 ** attempt)  # Exponential backoff
         if self._mirror is not None:
-            self._mirror_install(ckpt_path, step, host)
+            self._mirror_install(ckpt_path, step, host if copied is not None else None)   # (a live GPU dict is no host buffer)
         if self.config.save_only_latest_checkpoint:
             # delete every other checkpoint in the checkpoint folder
             for f in self.checkpoint_dir.glob("*.ckpt"):
@@ -475,8 +533,27 @@ class CustomTrainer(Trainer):
             _release_pinned_cache()
         if self._save_error is not None:
             raise self._save_error
+        ckpt = self._ckpt_dict(step, completed)
+        # The snapshot below is a whole parameter + optimizer copy in page-locked host memory (31 GB for pv_area0806 at
+        # 210k steps). When the host cannot hold it (other trainings / users; 2026-12-02 kaitain: pv was killed by the
+        # kernel OOM killer at its step-210000 save with 16 GB available), the checkpoint is written straight from the
+        # GPU instead: torch.save copies one storage at a time to the host, so the extra host memory is the largest
+        # single tensor; the training waits for the disk this once. MTGS_SAVE_HOST_RESERVE_GB (default 8) stays free.
+        need = _snapshot_bytes(ckpt); avail = _host_bytes_available()
+        reserve = float(os.environ.get("MTGS_SAVE_HOST_RESERVE_GB", 8)) * 2 ** 30
+        if avail is not None and need + reserve > avail:
+            say(f"[checkpoint] step {step}: the host snapshot needs {need / 2 ** 30:.1f} GB, {avail / 2 ** 30:.1f} GB available "
+                f"(reserve {reserve / 2 ** 30:.0f} GB): writing from the GPU tensor by tensor (training waits)", style="bold yellow")
+            t0 = time.time()
+            self._write_checkpoint_files(ckpt, None, ckpt_path, step)
+            del ckpt
+            say(f"[checkpoint] step {step} written in {time.time() - t0:.1f} s")
+            if self._save_error is not None:
+                raise self._save_error
+            return
         # one D2H pass into pinned host buffers; the writer thread waits on the event, not the training thread
-        host = self._host_snapshot(self._ckpt_dict(step, completed))
+        host = self._host_snapshot(ckpt)
+        del ckpt
         copied = torch.cuda.Event()
         copied.record()
         self._writer = threading.Thread(target=self._write_checkpoint, args=(host, copied, ckpt_path, step), daemon=False)

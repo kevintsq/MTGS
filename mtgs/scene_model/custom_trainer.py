@@ -260,6 +260,26 @@ class CustomTrainer(Trainer):
         return d
 
     @staticmethod
+    def _state_of_live_groups(state: dict, live: dict, what: str) -> dict:
+        """The checkpoint's optimizer / scheduler states of the parameter groups this model has.
+        A model resumed with other submodels than the checkpoint was trained with has no group for some states: with
+        MTGS_MASK_VEHICLES=1 the scene graph builds no rigid_object_* submodels, and a checkpoint trained without the
+        mask carries ~8 states per vehicle. load_pipeline skips their parameters ("Skipping loading of submodel"), but
+        nerfstudio's load_optimizers indexes every checkpoint key and died with KeyError (pn_pit06s continuation,
+        torch job 25910165, 2026-12-07). Those states are left out and reported; groups without a state start fresh."""
+        gone = [k for k in state if k not in live]
+        if gone:
+            fam = {}
+            for k in gone:
+                f = "rigid_object_*" if k.startswith("rigid_object_") else k.split(".")[0]
+                fam[f] = fam.get(f, 0) + 1
+            say(f"[resume] {len(gone)} {what} states belong to parameter groups this model does not have and are not loaded: {fam}")
+        fresh = [k for k in live if k not in state]
+        if fresh:
+            say(f"[resume] {len(fresh)} {what} groups have no state in the checkpoint and start fresh: {fresh[:8]}")
+        return {k: v for k, v in state.items() if k in live}
+
+    @staticmethod
     def _host_snapshot(obj):
         """The checkpoint dict with every tensor on the host. CUDA tensors go into pinned buffers by non-blocking
         copies queued behind the step's kernels (one D2H pass); the writer thread then serialises the local file
@@ -595,9 +615,9 @@ class CustomTrainer(Trainer):
         # optimizers from the live parameters before loading their state.
         self.optimizers = self.setup_optimizers()
         if "optimizers" in loaded_state:
-            self.optimizers.load_optimizers(loaded_state["optimizers"])
+            self.optimizers.load_optimizers(self._state_of_live_groups(loaded_state["optimizers"], self.optimizers.optimizers, "optimizer"))
         if "schedulers" in loaded_state and self.config.load_scheduler:
-            self.optimizers.load_schedulers(loaded_state["schedulers"])
+            self.optimizers.load_schedulers(self._state_of_live_groups(loaded_state["schedulers"], self.optimizers.schedulers, "scheduler"))
         if "scalers" in loaded_state:
             self.grad_scaler.load_state_dict(loaded_state["scalers"])
         say(f"Done loading Nerfstudio checkpoint from {load_path}")

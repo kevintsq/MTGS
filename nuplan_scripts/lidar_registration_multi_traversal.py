@@ -923,7 +923,7 @@ def _inconsistent_passes(vt, video_scene_dict, poses, scans_by_token, clouds):
     from scipy.spatial.transform import Rotation
     voxel = float(os.environ.get('MTGS_REG_MAP_ICP_VOXEL', 0.3))
     tol_m = float(os.environ.get('MTGS_REG_SWEEP_TOL_M', 0.15)); tol_deg = float(os.environ.get('MTGS_REG_SWEEP_TOL_DEG', 0.3))
-    nsamp = int(os.environ.get('MTGS_REG_SWEEP_SAMPLES', 16))
+    nsamp = int(os.environ.get('MTGS_REG_SWEEP_SAMPLES', 16)); min_step = float(os.environ.get('MTGS_REG_SWEEP_MIN_STEP_M', 2.0))
     tokens = [i['token'] for i in video_scene_dict[vt]['frame_infos'] if i['token'] in poses and i['token'] in scans_by_token]
     if len(tokens) < 5:
         return [], "no frames", {}
@@ -946,10 +946,19 @@ def _inconsistent_passes(vt, video_scene_dict, poses, scans_by_token, clouds):
         from scipy.spatial import cKDTree
         tree = cKDTree(txy)
         cand = [t for t in tokens if tree.query(poses[t][:2, 3])[0] < 30.0]
+        # one scan per PLACE: a pass that waits at a light has a hundred scans from one spot, and sampling by frame let that
+        # one spot be most of the sample (2026-12-21, ml_bos08n: pass 7 stood 60 s at a junction, 11 of its 16 sampled scans
+        # were that spot, 17-34 m beside the paths of passes 50 / 2, where the fit onto their far-range points is free in
+        # height / tilt: "7->50 0.89 m" with 0.03 m horizontal, while the passes through the same spot agreed to 0.01-0.03 m)
+        _kept, _last = [], None
+        for t in cand:
+            if _last is None or np.linalg.norm(poses[t][:2, 3] - _last) >= min_step:
+                _kept.append(t); _last = poses[t][:2, 3]
+        cand = _kept
         if len(cand) < 5:
             continue
         cand = cand[::max(1, len(cand) // nsamp)][:nsamp]
-        dts, rvs = [], []
+        dts, rvs, dvs, fts = [], [], [], []
         for t in cand:
             P = scans_by_token[t][:, :3]
             P = P[np.linalg.norm(P[:, :2], axis=1) < 60.0][::2]
@@ -963,12 +972,18 @@ def _inconsistent_passes(vt, video_scene_dict, poses, scans_by_token, clouds):
             if res.fitness < 0.3:
                 continue
             D = T @ np.linalg.inv(poses[t])
-            dts.append(float(np.linalg.norm(D[:3, 3] + (D[:3, :3] - np.eye(3)) @ poses[t][:3, 3])))
+            _dv = D[:3, 3] + (D[:3, :3] - np.eye(3)) @ poses[t][:3, 3]      # displacement of the scan origin, world axes
+            dts.append(float(np.linalg.norm(_dv))); dvs.append(poses[t][:3, :3].T @ _dv); fts.append(float(res.fitness))
             rvs.append(poses[t][:3, :3].T @ Rotation.from_matrix(D[:3, :3]).as_rotvec(degrees=True))
         if len(dts) < 5:
             continue   # no real overlap
         shift = float(np.median(dts)); rv = np.median(np.array(rvs), axis=0); shifts[u] = shift
-        rep.append(f"{u.split('-')[-1]}: {shift:.2f} m, roll {rv[0]:+.2f} pitch {rv[1]:+.2f} yaw {rv[2]:+.2f} deg ({len(dts)} scans)")
+        # the shift in the scan's own axes (median and spread per axis) tells a real offset (same vector in every scan)
+        # from scans that slide along a direction the other pass's cloud does not constrain (large spread on one axis)
+        _dm = np.median(np.array(dvs), axis=0); _ds = np.percentile(np.array(dvs), 90, axis=0) - np.percentile(np.array(dvs), 10, axis=0)
+        rep.append(f"{u.split('-')[-1]}: {shift:.2f} m (fwd {_dm[0]:+.2f} left {_dm[1]:+.2f} up {_dm[2]:+.2f}, 10-90 % spread "
+                   f"{_ds[0]:.2f} / {_ds[1]:.2f} / {_ds[2]:.2f}), roll {rv[0]:+.2f} pitch {rv[1]:+.2f} yaw {rv[2]:+.2f} deg "
+                   f"({len(dts)} of {len(cand)} scans, fitness {np.median(fts):.2f})")
         if shift > tol_m or np.abs(rv).max() > tol_deg:
             bad.append(u)
     return bad, ", ".join(rep), shifts
@@ -1404,17 +1419,23 @@ if __name__ == '__main__':
         # passes it overlaps is registered by map ICP onto the others; what still disagrees stops the stage.
         _pair_stop = float(os.environ.get('MTGS_QA_PASS_PAIR_STOP_M', 0.5))
         if _scans_by_token and _pair_stop > 0 and len(video_scene_dict) > 1:
+            _pair_rep = {}
             def _pair_table():
                 _cl, _tab = {}, {}
                 for _vt in video_scene_dict:
-                    for _u, _sh in _inconsistent_passes(_vt, video_scene_dict, result_poses_dict_aligned, _scans_by_token, _cl)[2].items():
+                    _, _pair_rep[_vt], _shs = _inconsistent_passes(_vt, video_scene_dict, result_poses_dict_aligned, _scans_by_token, _cl)
+                    for _u, _sh in _shs.items():
                         _tab[(_vt, _u)] = _sh
                 return _tab
+            def _say_pairs(tab):
+                for _vt in sorted({a for (a, b), sh in tab.items() if sh > _pair_stop} | {b for (a, b), sh in tab.items() if sh > _pair_stop}, key=_id):
+                    say(f"[pass QA]   scans of video {_id(_vt)} on the cloud of each overlapping pass: {_pair_rep[_vt]}", style="yellow")
             _id = lambda vt: vt.split('-')[-1]
             _fmt = lambda tab: ", ".join(f"{_id(a)}->{_id(b)} {sh:.2f} m" for (a, b), sh in sorted(tab.items(), key=lambda kv: -kv[1]) if sh > _pair_stop)
             _tab = _pair_table()
             if any(sh > _pair_stop for sh in _tab.values()):
                 say(f"[pass QA] passes disagree by more than {_pair_stop:g} m: {_fmt(_tab)}", style="bold red")
+                _say_pairs(_tab)
                 # The passes fall into groups that agree inside (connected components of the pairs within _pair_stop, a pair
                 # counting only when every measured direction agrees). The group with the most frames is the reference; every
                 # pass of another group that overlaps it is registered onto a map of the reference group ONLY (2026-11-17,
@@ -1464,7 +1485,7 @@ if __name__ == '__main__':
                 if any(sh > _pair_stop for sh in _tab.values()):
                     msg = (f"[pass QA] STOP: passes still disagree by more than MTGS_QA_PASS_PAIR_STOP_M={_pair_stop:g} m after the "
                            f"repair: {_fmt(_tab)}. The block would train ghost copies of the scene (two frames of reference).")
-                    say(msg, style="bold red")
+                    say(msg, style="bold red"); _say_pairs(_tab)
                     raise SystemExit(msg)
             say(f"[pass QA] {len(_tab)} overlapping pass pairs, largest disagreement "
                 f"{max(_tab.values()) if _tab else 0:.2f} m (stop above {_pair_stop:g} m)")

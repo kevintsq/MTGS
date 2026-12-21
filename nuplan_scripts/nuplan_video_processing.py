@@ -30,6 +30,39 @@ from nuplan_scripts.utils.constants import (
 )
 
 
+_NEAR_ROUTES = {}
+
+
+def near_served_routes(xy):
+    """MTGS_PASS_NEAR_ROUTES_M=<m> (2026-12-21): a pass keeps only its frames within <m> metres of a served scene route
+    (MTGS_SERVED_ROUTES), on top of the block box. The box of a street that runs diagonally holds long stretches of the
+    neighbouring streets; without this every chosen pass trains them too (ml_bos08 plan: 40 % of the north block's
+    track was the middle block's road). Same rule as the pass planner's ML_NEAR. Unset / 0 = the box alone, as before.
+    Returns a bool mask over the (n, 2) global xy."""
+    r = float(os.environ.get('MTGS_PASS_NEAR_ROUTES_M', 0) or 0)
+    if r <= 0:
+        return np.ones(len(xy), dtype=bool)
+    path = os.environ.get('MTGS_SERVED_ROUTES', '')
+    if path not in _NEAR_ROUTES:
+        if not path or not os.path.exists(path):
+            raise SystemExit(f"MTGS_PASS_NEAR_ROUTES_M={r:g} needs the served routes: MTGS_SERVED_ROUTES={path!r} not found")
+        import json
+        from scipy.spatial import cKDTree
+        pts = []
+        for route in json.load(open(path)).values():
+            route = np.asarray(route, dtype=float)[:, :2]
+            if len(route) == 0:
+                continue
+            pts.append(route[:1])
+            for p0, p1 in zip(route[:-1], route[1:]):       # 2 m steps along the route
+                n = max(int(np.linalg.norm(p1 - p0) / 2), 1)
+                pts.append(p0 + (p1 - p0) * np.linspace(0, 1, n + 1)[1:, None])
+        if not pts:
+            raise SystemExit(f"MTGS_PASS_NEAR_ROUTES_M={r:g}: no route in {path}")
+        _NEAR_ROUTES[path] = cKDTree(np.concatenate(pts))
+    return _NEAR_ROUTES[path].query(np.asarray(xy, dtype=float)[:, :2])[0] <= r
+
+
 class SplitVideoFromNuPlanDB:
 
     class PseudoDataset(Dataset):
@@ -72,6 +105,7 @@ class SplitVideoFromNuPlanDB:
 
             # Check if any part of trajectory is within the road block
             in_region = np.all(trajectory > self.road_block[:2], axis=1) & np.all(trajectory < self.road_block[2:], axis=1)
+            in_region &= near_served_routes(trajectory)
             if not in_region.any():
                 return None, []
 

@@ -102,6 +102,34 @@ def _retilt(R, d_from, d_to):
     return _R.from_rotvec([dd[0], dd[1], 0.0], degrees=True).as_matrix() @ R
 
 
+def _deglitch_logged_heights(dataset):
+    """Replace single-frame height glitches of the logged poses before they drive the odometry's motion prediction.
+
+    The odometry advances the last registered pose by the logged frame-to-frame motion (_register_frame_gravity). A logged
+    pose whose height is off for one frame (2026-12-21, ml_bos08s pass 55 frame 349: -5.33 m between +0.48 and 0.00, x / y
+    and attitude fine) gives a prediction 5.8 m down and, one frame later, 5.3 m up; the ICP held the first and settled the
+    second one road layer up (+4.1 m), the rest of the pass stayed there, the height harmonisation then lifted the end of
+    pass 42 onto it (+4.9 m over 70 m) and the step QA stopped the stage (3.25 m step). A height more than
+    MTGS_KISS_INS_Z_GLITCH_M (1 m) off the running median of 5 frames of its own pass is replaced by that median: on a
+    slope the heights are monotone and the median of 5 is the frame's own value, so real grades stay as logged.
+    Returns [(pass index, frame index in the pass, logged height minus median)]."""
+    lim = float(os.environ.get('MTGS_KISS_INS_Z_GLITCH_M', 1.0))
+    out = []
+    if lim <= 0:
+        return out
+    tid = np.asarray(dataset.traj_id)
+    for t in dict.fromkeys(tid.tolist()):
+        idx = np.where(tid == t)[0]
+        if len(idx) < 5:
+            continue
+        z = dataset.gt_poses[idx, 2, 3].copy()
+        med = np.array([np.median(z[max(0, i - 2):i + 3]) for i in range(len(z))])
+        for i in np.where(np.abs(z - med) > lim)[0]:
+            out.append((t, int(i), float(z[i] - med[i])))
+            dataset.gt_poses[idx[i], 2, 3] = med[i]
+    return out
+
+
 def _register_frame_gravity(self, frame, timestamps, gt_pose=None, traj_id=None):
     """KissICP.register_frame with the roll / pitch of the joint odometry held to gravity (2026-11-16).
 
@@ -505,6 +533,9 @@ def _level_passes_to_imu(video_scene_dict, result_poses_dict_aligned, scans_by_t
     return out
 
 
+_HARMONIZE_RANGE = {}   # pass -> (lowest, highest) height offset the last _harmonize_z removed along it
+
+
 def _harmonize_z(video_scene_dict, result_poses_dict_aligned, radius=15.0, min_nb=3, win=8, gate=0.3):
     """Put every pass on the height of the passes already registered around it.
 
@@ -535,7 +566,18 @@ def _harmonize_z(video_scene_dict, result_poses_dict_aligned, radius=15.0, min_n
             if near.sum() >= min_nb:
                 raw[i] = p[2] - float(np.median(R[near, 2]))
         ok = ~np.isnan(raw)
-        if ok.sum() >= 5 and abs(float(np.median(raw[ok]))) > gate:
+        # The decision is taken per PLACE (one frame per 2 m of path), and a pass is also corrected when a tenth of its
+        # places is more than MTGS_REG_Z_HARMONIZE_PART_M (0.75 m = the height QA gate) off. Until 2026-12-21 it was the
+        # median over FRAMES: ml_bos08s pass 32 stood at a junction for 129 of its 277 frames, at the reference height
+        # there, and ran up to 5 m off the reference along the 250 m south of it (the passes' odometry chains were
+        # tilted ~1.3 deg against each other); the frame median was under the gate, the pass was left as it was, and the
+        # block kept two road surfaces 4.7 m apart at its south end (pass QA: 3->55 2.96 m, stage stopped).
+        _pl, _last = [], None
+        for i in np.where(ok)[0]:
+            if _last is None or np.linalg.norm(pts[i, :2] - _last) >= 2.0:
+                _pl.append(i); _last = pts[i, :2]
+        _part = float(os.environ.get('MTGS_REG_Z_HARMONIZE_PART_M', 0.75))
+        if len(_pl) >= 5 and (abs(float(np.median(raw[_pl]))) > gate or float(np.percentile(np.abs(raw[_pl]), 90)) > _part):
             off = np.full(len(pts), np.nan)
             for i in range(len(pts)):
                 lo, hi = max(0, i - win), min(len(pts), i + win + 1)
@@ -550,7 +592,7 @@ def _harmonize_z(video_scene_dict, result_poses_dict_aligned, radius=15.0, min_n
             for i, info in enumerate(video_scene_dict[vt]['frame_infos']):
                 result_poses_dict_aligned[info['token']][2, 3] -= off[i]
             pts = pts.copy(); pts[:, 2] -= off
-            applied[vt] = float(np.median(raw[ok]))
+            applied[vt] = float(np.median(raw[_pl])); _HARMONIZE_RANGE[vt] = (float(np.min(off)), float(np.max(off)))
         ref.append(pts)
     return applied
 
@@ -1046,6 +1088,10 @@ if __name__ == '__main__':
         video_scene = video_scene
     )
 
+    for _t, _i, _dz in _deglitch_logged_heights(kiss_icp_dataset):
+        say(f"Pass {_t} frame {_i}: logged height {_dz:+.2f} m off the frames around it -> replaced by their median for the "
+            f"odometry's motion prediction (MTGS_KISS_INS_Z_GLITCH_M).", style="yellow")
+
     kiss_icp_pipeline = OdometryPipeline(
         dataset=kiss_icp_dataset,
         config=None,
@@ -1212,7 +1258,9 @@ if __name__ == '__main__':
             style="yellow" if ok else None)
     _applied = _harmonize_z(video_scene_dict, result_poses_dict_aligned)
     for vt, off in _applied.items():
-        say(f"Traversal {vt.split('-')[-1]}: height corrected by {-off:+.2f} m onto the other passes.", style="yellow")
+        _lo, _hi = _HARMONIZE_RANGE.get(vt, (off, off))
+        say(f"Traversal {vt.split('-')[-1]}: height corrected by {-off:+.2f} m onto the other passes (median over its places; "
+            f"{-_hi:+.2f} to {-_lo:+.2f} m along the pass).", style="yellow")
     # Height QA: the BEV metrics above cannot see a pass that ICP settled 1-3 m
     # above or below the others (fk_loc_0185 trav 20 +3.3 m, fp_gapC_010 trav 18
     # +1.0 m passed EPE/ATE/ARE and trained a second road layer).
